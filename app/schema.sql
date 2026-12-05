@@ -8,6 +8,12 @@ CREATE TABLE IF NOT EXISTS nodes (
     y_km     DOUBLE PRECISION NOT NULL
 );
 
+-- Catalogue price, so the order amount is computed server-side (never trusted from clients).
+CREATE TABLE IF NOT EXISTS products (
+    sku          TEXT PRIMARY KEY,
+    price_minor  BIGINT NOT NULL CHECK (price_minor >= 0)
+);
+
 -- Physical stock per node. `allocated` = units sold and assigned to this node.
 -- The CHECK is the last line of defence: a node can never be allocated into its safety stock.
 CREATE TABLE IF NOT EXISTS node_stock (

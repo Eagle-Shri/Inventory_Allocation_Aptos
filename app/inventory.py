@@ -12,10 +12,13 @@ global lock.
 Lock ordering (deadlock freedom)
 --------------------------------
 Within a transaction, pool rows are touched in ascending SKU order. Within one SKU:
-  * fast path locks exactly ONE shard, picked at random among shards that are free
-    (SKIP LOCKED) and have enough units: it never waits on a sibling shard;
-  * fallback path locks ALL shards of that SKU in ascending shard order.
-So any wait goes from a lower (sku, shard) to a higher one -> no cycles.
+  1. take a random FREE shard with enough units (SKIP LOCKED): never waits;
+  2. all busy: wait on ONE random shard with enough units, holding no sibling shard;
+  3. stock fragmented across shards: lock ALL shards in ascending order and draw across.
+Tiers 1-2 hold at most one shard of the SKU and never wait while holding one, and tier 3
+waits only in ascending order -> no cycles. Tier 2 is what makes sharding pay off under
+contention: before it existed, "all shards busy" fell through to tier 3 and serialised
+every request on every shard (measured: no gain from 16 shards).
 """
 from __future__ import annotations
 
@@ -34,40 +37,75 @@ class OutOfStock(Exception):
         self.sku, self.requested, self.available = sku, requested, available
 
 
-class _FastPathMiss(Exception):
-    pass
+class _Miss(Exception):
+    """Roll back the current SAVEPOINT (dropping any lock it took) and try the next tier."""
+
+
+# Tier 1: any shard that is free right now (SKIP LOCKED) and can cover qty. Never waits.
+_FREE_SHARD = """
+    WITH pick AS (
+        SELECT shard FROM sku_pool
+         WHERE sku = $1 AND sellable - reserved - sold >= $2
+         ORDER BY random() LIMIT 1
+         FOR UPDATE SKIP LOCKED)
+    UPDATE sku_pool p SET reserved = p.reserved + $2
+      FROM pick
+     WHERE p.sku = $1 AND p.shard = pick.shard
+    RETURNING p.shard"""
+
+# Tier 2: all shards busy -> queue on ONE random shard that had enough stock in our
+# snapshot, re-checking after the wait. `picked` NULL means no single shard can cover qty.
+_ONE_SHARD = """
+    WITH pick AS (
+        SELECT shard FROM sku_pool
+         WHERE sku = $1 AND sellable - reserved - sold >= $2
+         ORDER BY random() LIMIT 1),
+    upd AS (
+        UPDATE sku_pool p SET reserved = p.reserved + $2
+          FROM pick
+         WHERE p.sku = $1 AND p.shard = pick.shard AND p.sellable - p.reserved - p.sold >= $2
+        RETURNING p.shard)
+    SELECT (SELECT shard FROM pick) AS picked, (SELECT shard FROM upd) AS got"""
+
+
+async def _single_shard(conn: asyncpg.Connection, sku: str, qty: int) -> int | None:
+    """Take qty from one shard, or return None if stock is too fragmented for that.
+
+    Every attempt runs in its own SAVEPOINT. When a row lock meets a concurrently
+    updated row, Postgres locks the newest version, re-checks the WHERE and, if that
+    fails, skips the row but KEEPS the lock. A stray lock like that would break the
+    ordered locking of the fallback and deadlock; rolling back the savepoint drops it.
+    Statements are CTEs because a CTE with random()/FOR UPDATE is evaluated exactly once
+    (as a subquery in UPDATE ... FROM it could be rescanned and hit a second shard).
+    (Both bugs were found by test_concurrent_multi_sku_carts_never_oversell_or_deadlock.)
+    """
+    try:
+        async with conn.transaction():
+            rows = await conn.fetch(_FREE_SHARD, sku, qty)
+            assert len(rows) <= 1, "must touch at most one shard"
+            if not rows:
+                raise _Miss
+            return rows[0]["shard"]
+    except _Miss:
+        pass
+    for _ in range(3):
+        try:
+            async with conn.transaction():
+                r = await conn.fetchrow(_ONE_SHARD, sku, qty)
+                if r["got"] is not None:
+                    return r["got"]
+                if r["picked"] is None:
+                    return None          # no shard holds qty on its own: go to fallback
+                raise _Miss              # someone drained it while we waited: retry
+        except _Miss:
+            continue
+    return None
 
 
 async def _reserve_sku(conn: asyncpg.Connection, sku: str, qty: int) -> list[tuple[int, int]]:
-    # Fast path: one random, unlocked shard that can cover the whole quantity.
-    # * MUST be a CTE: as a subquery in UPDATE ... FROM, the planner may rescan it per
-    #   outer row, re-rolling random() and incrementing a second shard that the
-    #   reservation never records. A CTE with FOR UPDATE is evaluated exactly once.
-    # * MUST run in a SAVEPOINT: when FOR UPDATE meets a concurrently-updated row it
-    #   locks the newest version, re-checks the WHERE, and if that fails skips the row
-    #   but KEEPS the lock. A leftover lock on a random shard would break the ordered
-    #   locking of the fallback below and deadlock. Rolling back the savepoint drops it.
-    # (Both bugs were found by test_concurrent_multi_sku_carts_never_oversell_or_deadlock.)
-    try:
-        async with conn.transaction():  # nested -> SAVEPOINT
-            rows = await conn.fetch(
-                """
-                WITH pick AS (
-                    SELECT shard FROM sku_pool
-                     WHERE sku = $1 AND sellable - reserved - sold >= $2
-                     ORDER BY random() LIMIT 1
-                     FOR UPDATE SKIP LOCKED)
-                UPDATE sku_pool p SET reserved = p.reserved + $2
-                  FROM pick
-                 WHERE p.sku = $1 AND p.shard = pick.shard
-                RETURNING p.shard
-                """, sku, qty)
-            assert len(rows) <= 1, "fast path must touch at most one shard"
-            if not rows:
-                raise _FastPathMiss
-        return [(rows[0]["shard"], qty)]
-    except _FastPathMiss:
-        pass
+    shard = await _single_shard(conn, sku, qty)
+    if shard is not None:
+        return [(shard, qty)]
 
     # Fallback: lock every shard of the SKU in order and draw across them.
     rows = await conn.fetch(

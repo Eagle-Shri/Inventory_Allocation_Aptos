@@ -31,14 +31,14 @@ async def create(pool: asyncpg.Pool, reservation_id: uuid.UUID, lines: dict[str,
                  ttl_s: int) -> tuple[int, dict]:
     """Idempotent by reservation_id: a re-run after a crash returns the existing hold."""
     async def tx(conn):
-        existing = await render(conn, reservation_id)
-        if existing:
-            return 201, existing
-        await inventory.reserve(conn, reservation_id, lines, ttl_s)
-        return 201, await render(conn, reservation_id)
+        if not await conn.fetchval("SELECT true FROM reservations WHERE reservation_id = $1",
+                                   reservation_id):
+            await inventory.reserve(conn, reservation_id, lines, ttl_s)
 
     try:
-        return await retry_tx(pool, tx)
+        await retry_tx(pool, tx)  # render AFTER commit: shorter hold on the hot pool row
+        async with pool.acquire() as conn:
+            return 201, await render(conn, reservation_id)
     except OutOfStock as e:
         return 409, out_of_stock_body(e)
     except asyncpg.UniqueViolationError:

@@ -81,6 +81,16 @@ async def test_concurrent_multi_sku_carts_never_oversell_or_deadlock(pool, shard
         assert t["reserved"] <= 20 and t["available"] >= 0
 
 
+async def test_busy_shards_never_cause_false_out_of_stock(pool):
+    # Exactly as many units as requests: every one must succeed even though, under this
+    # contention, most callers find all 16 shards locked at the moment they arrive.
+    await seed(pool, [{"sku": "HOT", "node_id": "W1", "on_hand": 200}], shards=16)
+    results = await asyncio.gather(*[try_reserve(pool, {"HOT": 1}) for _ in range(200)])
+    assert all(results)
+    assert await pool_totals(pool, "HOT") == {"sellable": 200, "reserved": 200, "sold": 0, "available": 0}
+    assert await try_reserve(pool, {"HOT": 1}) is None
+
+
 async def test_two_reapers_release_each_hold_exactly_once(pool):
     await seed(pool, [{"sku": "A", "node_id": "W1", "on_hand": 50}], shards=2)
     for _ in range(40):
