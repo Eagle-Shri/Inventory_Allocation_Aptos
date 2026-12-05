@@ -1,0 +1,9 @@
+.git
+**/__pycache__
+.pytest_cache
+.hypothesis
+tests
+harness
+docs
+*.pdf
+*.zip

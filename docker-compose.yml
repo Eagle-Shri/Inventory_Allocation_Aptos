@@ -1,3 +1,26 @@
+# docker compose up --build   -> Postgres, mock payment, 2 API replicas, nginx on :8080
+name: aptos   # fixed project name -> stable container names (harness chaos uses them),
+              # whatever folder the project is unzipped into
+x-api: &api
+  build: .
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    payment: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=2)"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+  environment: &api-env
+    DATABASE_URL: postgresql://aptos:aptos@postgres:5432/aptos
+    PAYMENT_URL: http://payment:9000
+    ADMIN_ENABLED: "1"          # harness seeding; turn off outside test environments
+    RESERVATION_TTL_S: "300"
+    SAGA_LEASE_S: "15"
+    IDEM_LEASE_S: "10"         # > worst-case checkout (~3 s); bounds how long a replay waits on a dead owner
+    DB_POOL_MAX: "40"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -6,11 +29,40 @@ services:
       POSTGRES_PASSWORD: aptos
       POSTGRES_DB: aptos
     command: ["postgres", "-c", "max_connections=200"]
-    ports: ["5432:5432"]
+    ports: ["5433:5432"]   # 5433 on the host: avoids clashing with a local Postgres
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U aptos -d aptos"]
       interval: 2s
       timeout: 3s
       retries: 30
 
-  # api1, api2, nginx and mock-payment are added in phases 2-5.
+  payment:   # mock provider: lives in harness/, not application code
+    build: ./harness/mock_payment
+    environment:
+      DECLINE_RATE: "0.15"
+      TIMEOUT_RATE: "0.05"
+      STALL_S: "5"
+    ports: ["9000:9000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api1:
+    <<: *api
+    environment: { <<: *api-env, REPLICA_ID: api1 }
+    ports: ["8001:8000"]
+
+  api2:
+    <<: *api
+    environment: { <<: *api-env, REPLICA_ID: api2 }
+    ports: ["8002:8000"]
+
+  nginx:
+    image: nginx:1.27.4-alpine
+    volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["8080:80"]
+    depends_on:
+      api1: { condition: service_healthy }
+      api2: { condition: service_healthy }
